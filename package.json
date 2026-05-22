@@ -1,0 +1,16 @@
+{
+  "name": "clean-search-results",
+  "version": "1.0.0",
+  "description": "Obsidian plugin to clean search result display",
+  "main": "main.js",
+  "scripts": {
+    "build": "esbuild main.ts --bundle --external:obsidian --outfile=main.js --platform=node --format=cjs",
+    "dev": "esbuild main.ts --bundle --external:obsidian --outfile=main.js --platform=node --format=cjs --watch"
+  },
+  "devDependencies": {
+    "@types/node": "16.18.96",
+    "esbuild": "0.21.5",
+    "obsidian": "latest",
+    "typescript": "5.4.5"
+  }
+}

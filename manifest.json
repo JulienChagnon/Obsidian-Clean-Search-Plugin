@@ -1,0 +1,9 @@
+{
+  "id": "clean-search-results",
+  "name": "Clean Search Results",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Strips <mark> HTML tags and markdown heading prefixes (###) from search result previews.",
+  "author": "Julien",
+  "isDesktopOnly": false
+}
