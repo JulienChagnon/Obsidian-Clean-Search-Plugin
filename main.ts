@@ -1,7 +1,5 @@
 import { Plugin } from "obsidian";
 
-const MATCH_SELECTOR = ".search-result-file-match";
-const MATCHES_SELECTOR = ".search-result-file-matches";
 const HIGHLIGHT_CLASS = "search-result-file-matched-text";
 
 // Mark background colours that denote a heading level, best (top) first.
@@ -22,6 +20,13 @@ const PRI_CODE = 300;
 // Show at most this many (highest-priority) matches per note.
 const MAX_PER_NOTE = 5;
 
+/**
+ * Obsidian's search pane is virtualised: a note's matches live in the scroller's
+ * data model (`fileItem.vChildren`), and the scroller positions rows from that
+ * model, not from the DOM. So we work on the model — sorting and capping each
+ * note's `vChildren` — instead of moving or hiding rendered rows. Touching the
+ * DOM directly desynced the scroller and broke scrolling.
+ */
 export default class CleanSearchResults extends Plugin {
   private observer: MutationObserver | null = null;
   private scheduled = false;
@@ -60,10 +65,10 @@ export default class CleanSearchResults extends Plugin {
   }
 
   /**
-   * Obsidian re-renders search rows in place (each keystroke) and recycles them
-   * while scrolling, so we debounce and re-scan every visible match instead of
-   * reacting to specific nodes. The per-element guard (data-cs-clean) keeps this
-   * cheap and stops our own DOM writes from looping the observer.
+   * Obsidian rebuilds search results on every keystroke, so we debounce to one
+   * animation frame and re-scan the model. Processing is idempotent — a note
+   * that is already sorted/capped/cleaned reports no change — so the scans that
+   * fire while scrolling are cheap no-ops and never re-trigger a re-layout.
    */
   private scheduleScan() {
     if (this.scheduled) return;
@@ -78,11 +83,25 @@ export default class CleanSearchResults extends Plugin {
     // Detach while we mutate so our own writes don't re-trigger the observer.
     this.observer?.disconnect();
     try {
-      const matches = document.querySelectorAll<HTMLElement>(MATCH_SELECTOR);
-      for (const el of Array.from(matches)) {
-        this.cleanMatch(el);
+      for (const leaf of this.app.workspace.getLeavesOfType("search")) {
+        const dom = (leaf.view as any)?.dom;
+        const files: any[] = dom?.vChildren?.children;
+        if (!Array.isArray(files)) continue;
+
+        let changed = false;
+        for (const fileItem of files) {
+          try {
+            if (this.processFileItem(fileItem)) changed = true;
+          } catch (e) {
+            console.error("Clean Search Results: failed on a note", e);
+          }
+        }
+
+        // Re-measure once, and only when we actually changed something — which
+        // happens when results first appear, not while scrolling. This corrects
+        // the heights for the capped/cleaned notes without per-frame flicker.
+        if (changed) dom?.infinityScroll?.invalidateAll?.();
       }
-      this.reorder();
     } finally {
       this.observer?.observe(this.getContainer(), {
         childList: true,
@@ -91,104 +110,85 @@ export default class CleanSearchResults extends Plugin {
     }
   }
 
-  private cleanMatch(el: HTMLElement) {
-    const current = el.textContent ?? "";
-    if (el.dataset.csClean === current) return; // already processed, unchanged
+  /**
+   * Sort one note's matches by priority, keep the top MAX_PER_NOTE, and prettify
+   * their text. Returns true if anything was changed (so the caller knows to
+   * re-measure). Idempotent: a note already in its final shape returns false.
+   */
+  private processFileItem(fileItem: any): boolean {
+    const vc = fileItem?.vChildren;
+    const items: any[] | undefined = vc?.children;
+    if (!vc || !Array.isArray(items) || items.length === 0) return false;
 
-    // Classify from the RAW text (mark colours/backticks are still present here).
-    el.dataset.csPriority = String(classifyPriority(current));
+    // Order by heading priority (stable on ties), then cap.
+    const sorted = items
+      .map((m, i) => ({ m, i, k: matchPriority(m) }))
+      .sort((a, b) => a.k - b.k || a.i - b.i)
+      .map((x) => x.m);
+    const kept = sorted.slice(0, MAX_PER_NOTE);
+    const dropped = sorted.slice(MAX_PER_NOTE);
 
-    const clean = cleanMarkdown(current);
-    if (clean === current) {
-      // Nothing to strip — leave Obsidian's original highlighting untouched.
-      el.dataset.csClean = current;
-      return;
+    let changed = false;
+
+    // Replace the model's children only when the order/length actually differs,
+    // then detach the rows we dropped so the scroller stops accounting for them.
+    if (!sameOrder(items, kept)) {
+      vc.setChildren(kept);
+      for (const m of dropped) m?.el?.remove?.();
+      changed = true;
     }
 
-    const terms = Array.from(
-      el.querySelectorAll<HTMLElement>("." + HIGHLIGHT_CLASS)
-    )
-      .map((s) => s.textContent ?? "")
-      .filter((t) => t.length > 0);
-
-    rebuildWithHighlights(el, clean, terms);
-    el.dataset.csClean = clean;
-  }
-
-  /** Reorder matches within each file, then files by their best match. */
-  private reorder() {
-    const groups = Array.from(
-      document.querySelectorAll<HTMLElement>(MATCHES_SELECTOR)
-    );
-    if (groups.length === 0) return;
-
-    // 1) Sort matches within each file, then show only the top N per note.
-    for (const group of groups) {
-      const items = Array.from(group.children).filter(
-        (c): c is HTMLElement =>
-          c instanceof HTMLElement &&
-          c.classList.contains("search-result-file-match")
-      );
-      const sorted = sortByPriority(items, (el) => priorityOf(el));
-      applyOrder(group, items, sorted);
-      sorted.forEach((el, idx) => {
-        const display = idx < MAX_PER_NOTE ? "" : "none";
-        if (el.style.display !== display) el.style.display = display;
-      });
+    // Prettify the surviving rows' preview text.
+    for (const m of kept) {
+      const el = m?.el as HTMLElement | undefined;
+      if (el && cleanMatchEl(el)) changed = true;
     }
 
-    // 2) Sort files by their best (lowest) match priority.
-    const byParent = new Map<HTMLElement, HTMLElement[]>();
-    for (const group of groups) {
-      const wrapper = group.parentElement;
-      const parent = wrapper?.parentElement;
-      if (!wrapper || !(parent instanceof HTMLElement)) continue;
-      if (!byParent.has(parent)) byParent.set(parent, []);
-      byParent.get(parent)!.push(wrapper);
-    }
-    for (const [parent, wrappers] of byParent) {
-      const sorted = sortByPriority(wrappers, (w) => bestPriority(w));
-      applyOrder(parent, wrappers, sorted);
-    }
+    return changed;
   }
 }
 
-function priorityOf(el: HTMLElement): number {
-  const v = el.dataset.csPriority;
-  return v === undefined ? PRI_PLAIN : Number(v);
+/** Priority of a single match item, read from its raw note markdown. */
+function matchPriority(m: any): number {
+  const content: string = typeof m?.content === "string" ? m.content : "";
+  if (!content) return PRI_PLAIN;
+  const start = typeof m?.start === "number" ? m.start : 0;
+  const end = typeof m?.end === "number" ? m.end : content.length;
+  // Extend back to the start of the line so a heading marker (`#`) is included.
+  const lineStart = content.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  return classifyPriority(content.slice(lineStart, end));
 }
 
-function bestPriority(wrapper: HTMLElement): number {
-  let best = Number.POSITIVE_INFINITY;
-  wrapper
-    .querySelectorAll<HTMLElement>(MATCH_SELECTOR)
-    .forEach((it) => (best = Math.min(best, priorityOf(it))));
-  return Number.isFinite(best) ? best : PRI_PLAIN;
+/** True if `a` and `b` hold the same elements in the same order. */
+function sameOrder(a: any[], b: any[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
-/** Stable-sort a copy of `items` by `key` (ascending; original order on ties). */
-function sortByPriority(
-  items: HTMLElement[],
-  key: (el: HTMLElement) => number
-): HTMLElement[] {
-  return items
-    .map((el, i) => ({ el, i, k: key(el) }))
-    .sort((a, b) => a.k - b.k || a.i - b.i)
-    .map((x) => x.el);
-}
+/**
+ * Strip markdown from a rendered match row, preserving its search highlights.
+ * Returns true if the row's text was rewritten.
+ */
+function cleanMatchEl(el: HTMLElement): boolean {
+  const current = el.textContent ?? "";
+  if (el.dataset.csClean === current) return false; // already processed, unchanged
 
-/** Re-append `sorted` under `parent`, but only if it differs from `current`. */
-function applyOrder(
-  parent: HTMLElement,
-  current: HTMLElement[],
-  sorted: HTMLElement[]
-): void {
-  for (let i = 0; i < current.length; i++) {
-    if (current[i] !== sorted[i]) {
-      for (const el of sorted) parent.appendChild(el);
-      return;
-    }
+  const clean = cleanMarkdown(current);
+  if (clean === current) {
+    el.dataset.csClean = current; // nothing to strip — leave it untouched
+    return false;
   }
+
+  const terms = Array.from(
+    el.querySelectorAll<HTMLElement>("." + HIGHLIGHT_CLASS)
+  )
+    .map((s) => s.textContent ?? "")
+    .filter((t) => t.length > 0);
+
+  rebuildWithHighlights(el, clean, terms);
+  el.dataset.csClean = clean;
+  return true;
 }
 
 /** Decide a sort priority for a raw search-result line. Lower sorts first. */

@@ -26,8 +26,6 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
-var MATCH_SELECTOR = ".search-result-file-match";
-var MATCHES_SELECTOR = ".search-result-file-matches";
 var HIGHLIGHT_CLASS = "search-result-file-matched-text";
 var HEADING_COLORS = [
   "#ff5582a6",
@@ -76,10 +74,10 @@ var CleanSearchResults = class extends import_obsidian.Plugin {
     }
   }
   /**
-   * Obsidian re-renders search rows in place (each keystroke) and recycles them
-   * while scrolling, so we debounce and re-scan every visible match instead of
-   * reacting to specific nodes. The per-element guard (data-cs-clean) keeps this
-   * cheap and stops our own DOM writes from looping the observer.
+   * Obsidian rebuilds search results on every keystroke, so we debounce to one
+   * animation frame and re-scan the model. Processing is idempotent — a note
+   * that is already sorted/capped/cleaned reports no change — so the scans that
+   * fire while scrolling are cheap no-ops and never re-trigger a re-layout.
    */
   scheduleScan() {
     if (this.scheduled) return;
@@ -92,11 +90,20 @@ var CleanSearchResults = class extends import_obsidian.Plugin {
   scan() {
     this.observer?.disconnect();
     try {
-      const matches = document.querySelectorAll(MATCH_SELECTOR);
-      for (const el of Array.from(matches)) {
-        this.cleanMatch(el);
+      for (const leaf of this.app.workspace.getLeavesOfType("search")) {
+        const dom = leaf.view?.dom;
+        const files = dom?.vChildren?.children;
+        if (!Array.isArray(files)) continue;
+        let changed = false;
+        for (const fileItem of files) {
+          try {
+            if (this.processFileItem(fileItem)) changed = true;
+          } catch (e) {
+            console.error("Clean Search Results: failed on a note", e);
+          }
+        }
+        if (changed) dom?.infinityScroll?.invalidateAll?.();
       }
-      this.reorder();
     } finally {
       this.observer?.observe(this.getContainer(), {
         childList: true,
@@ -104,71 +111,58 @@ var CleanSearchResults = class extends import_obsidian.Plugin {
       });
     }
   }
-  cleanMatch(el) {
-    const current = el.textContent ?? "";
-    if (el.dataset.csClean === current) return;
-    el.dataset.csPriority = String(classifyPriority(current));
-    const clean = cleanMarkdown(current);
-    if (clean === current) {
-      el.dataset.csClean = current;
-      return;
+  /**
+   * Sort one note's matches by priority, keep the top MAX_PER_NOTE, and prettify
+   * their text. Returns true if anything was changed (so the caller knows to
+   * re-measure). Idempotent: a note already in its final shape returns false.
+   */
+  processFileItem(fileItem) {
+    const vc = fileItem?.vChildren;
+    const items = vc?.children;
+    if (!vc || !Array.isArray(items) || items.length === 0) return false;
+    const sorted = items.map((m, i) => ({ m, i, k: matchPriority(m) })).sort((a, b) => a.k - b.k || a.i - b.i).map((x) => x.m);
+    const kept = sorted.slice(0, MAX_PER_NOTE);
+    const dropped = sorted.slice(MAX_PER_NOTE);
+    let changed = false;
+    if (!sameOrder(items, kept)) {
+      vc.setChildren(kept);
+      for (const m of dropped) m?.el?.remove?.();
+      changed = true;
     }
-    const terms = Array.from(
-      el.querySelectorAll("." + HIGHLIGHT_CLASS)
-    ).map((s) => s.textContent ?? "").filter((t) => t.length > 0);
-    rebuildWithHighlights(el, clean, terms);
-    el.dataset.csClean = clean;
-  }
-  /** Reorder matches within each file, then files by their best match. */
-  reorder() {
-    const groups = Array.from(
-      document.querySelectorAll(MATCHES_SELECTOR)
-    );
-    if (groups.length === 0) return;
-    for (const group of groups) {
-      const items = Array.from(group.children).filter(
-        (c) => c instanceof HTMLElement && c.classList.contains("search-result-file-match")
-      );
-      const sorted = sortByPriority(items, (el) => priorityOf(el));
-      applyOrder(group, items, sorted);
-      sorted.forEach((el, idx) => {
-        const display = idx < MAX_PER_NOTE ? "" : "none";
-        if (el.style.display !== display) el.style.display = display;
-      });
+    for (const m of kept) {
+      const el = m?.el;
+      if (el && cleanMatchEl(el)) changed = true;
     }
-    const byParent = /* @__PURE__ */ new Map();
-    for (const group of groups) {
-      const wrapper = group.parentElement;
-      const parent = wrapper?.parentElement;
-      if (!wrapper || !(parent instanceof HTMLElement)) continue;
-      if (!byParent.has(parent)) byParent.set(parent, []);
-      byParent.get(parent).push(wrapper);
-    }
-    for (const [parent, wrappers] of byParent) {
-      const sorted = sortByPriority(wrappers, (w) => bestPriority(w));
-      applyOrder(parent, wrappers, sorted);
-    }
+    return changed;
   }
 };
-function priorityOf(el) {
-  const v = el.dataset.csPriority;
-  return v === void 0 ? PRI_PLAIN : Number(v);
+function matchPriority(m) {
+  const content = typeof m?.content === "string" ? m.content : "";
+  if (!content) return PRI_PLAIN;
+  const start = typeof m?.start === "number" ? m.start : 0;
+  const end = typeof m?.end === "number" ? m.end : content.length;
+  const lineStart = content.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  return classifyPriority(content.slice(lineStart, end));
 }
-function bestPriority(wrapper) {
-  let best = Number.POSITIVE_INFINITY;
-  wrapper.querySelectorAll(MATCH_SELECTOR).forEach((it) => best = Math.min(best, priorityOf(it)));
-  return Number.isFinite(best) ? best : PRI_PLAIN;
+function sameOrder(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
-function sortByPriority(items, key) {
-  return items.map((el, i) => ({ el, i, k: key(el) })).sort((a, b) => a.k - b.k || a.i - b.i).map((x) => x.el);
-}
-function applyOrder(parent, current, sorted) {
-  for (let i = 0; i < current.length; i++) {
-    if (current[i] !== sorted[i]) {
-      for (const el of sorted) parent.appendChild(el);
-      return;
-    }
+function cleanMatchEl(el) {
+  const current = el.textContent ?? "";
+  if (el.dataset.csClean === current) return false;
+  const clean = cleanMarkdown(current);
+  if (clean === current) {
+    el.dataset.csClean = current;
+    return false;
   }
+  const terms = Array.from(
+    el.querySelectorAll("." + HIGHLIGHT_CLASS)
+  ).map((s) => s.textContent ?? "").filter((t) => t.length > 0);
+  rebuildWithHighlights(el, clean, terms);
+  el.dataset.csClean = clean;
+  return true;
 }
 function classifyPriority(raw) {
   const colors = Array.from(
