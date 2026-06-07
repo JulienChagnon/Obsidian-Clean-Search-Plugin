@@ -97,6 +97,18 @@ export default class CleanSearchResults extends Plugin {
           }
         }
 
+        // Order whole notes by their best match, so a note with a top-level
+        // heading hit floats above one whose best hit is plain text. (This
+        // overrides Obsidian's search-sort dropdown by design.)
+        const noteSorted = files
+          .map((f, i) => ({ f, i, k: noteBestPriority(f) }))
+          .sort((a, b) => a.k - b.k || a.i - b.i)
+          .map((x) => x.f);
+        if (!sameOrder(files, noteSorted)) {
+          dom.vChildren.setChildren(noteSorted);
+          changed = true;
+        }
+
         // Re-measure once, and only when we actually changed something — which
         // happens when results first appear, not while scrolling. This corrects
         // the heights for the capped/cleaned notes without per-frame flicker.
@@ -146,6 +158,16 @@ export default class CleanSearchResults extends Plugin {
 
     return changed;
   }
+}
+
+/**
+ * A note's sort key: the priority of its best match. `processFileItem` has
+ * already sorted each note's matches ascending, so the first one is the best.
+ * Notes with no matches sink to the bottom.
+ */
+function noteBestPriority(fileItem: any): number {
+  const first = fileItem?.vChildren?.children?.[0];
+  return first ? matchPriority(first) : Number.POSITIVE_INFINITY;
 }
 
 /** Priority of a single match item, read from its raw note markdown. */
@@ -207,8 +229,10 @@ export function classifyPriority(raw: string): number {
   }
   if (colorRank === null && colors.length > 0) colorRank = GENERIC_COLOR_RANK;
 
-  // Top band: markdown headings, by level (#### above #####); colour breaks ties.
-  const md = raw.match(/^\s*(?:>\s?)*(#{1,6})\s+\S/);
+  // Top band: markdown headings, by level (## above ###); colour breaks ties.
+  // H1 (single #) is intentionally excluded — a lone "# " is too often a code
+  // or shell comment, so we let those fall through to plain text below.
+  const md = raw.match(/^\s*(?:>\s?)*(#{2,6})\s+\S/);
   if (md) return md[1].length * 10 + (colorRank ?? 9);
 
   // Next band: any colour-highlighted line sorts above plain text.

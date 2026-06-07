@@ -102,6 +102,11 @@ var CleanSearchResults = class extends import_obsidian.Plugin {
             console.error("Clean Search Results: failed on a note", e);
           }
         }
+        const noteSorted = files.map((f, i) => ({ f, i, k: noteBestPriority(f) })).sort((a, b) => a.k - b.k || a.i - b.i).map((x) => x.f);
+        if (!sameOrder(files, noteSorted)) {
+          dom.vChildren.setChildren(noteSorted);
+          changed = true;
+        }
         if (changed) dom?.infinityScroll?.invalidateAll?.();
       }
     } finally {
@@ -136,6 +141,10 @@ var CleanSearchResults = class extends import_obsidian.Plugin {
     return changed;
   }
 };
+function noteBestPriority(fileItem) {
+  const first = fileItem?.vChildren?.children?.[0];
+  return first ? matchPriority(first) : Number.POSITIVE_INFINITY;
+}
 function matchPriority(m) {
   const content = typeof m?.content === "string" ? m.content : "";
   if (!content) return PRI_PLAIN;
@@ -176,7 +185,7 @@ function classifyPriority(raw) {
     }
   }
   if (colorRank === null && colors.length > 0) colorRank = GENERIC_COLOR_RANK;
-  const md = raw.match(/^\s*(?:>\s?)*(#{1,6})\s+\S/);
+  const md = raw.match(/^\s*(?:>\s?)*(#{2,6})\s+\S/);
   if (md) return md[1].length * 10 + (colorRank ?? 9);
   if (colorRank !== null) return PRI_COLOR_BASE + colorRank;
   if (raw.includes("`")) return PRI_CODE;
